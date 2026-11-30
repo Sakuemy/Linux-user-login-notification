@@ -1,14 +1,161 @@
-Создать файл monitor_logins.sh в /root/
-sudo chmod +x /root/monitor_logins.sh
-sudo nano /etc/systemd/system/monitor-logins.service
-[Unit]
-Description=Monitor logins and send Telegram notifications
-After=network.target
-[Service]
-ExecStart=/root/monitor_logins.sh
-Restart=always
-[Install]
-WantedBy=multi-user.target
+# ssh-login-notify
 
-sudo systemctl start monitor-logins.service
-sudo systemctl enable monitor-logins.service
+Один Bash-скрипт, который присылает в Telegram уведомления:
+
+- ✅ об **успешных** входах по SSH (пользователь, IP, метод аутентификации);
+- ⚠️ о **неудачных** попытках входа (пользователь, IP, метод), с защитой от спама при переборе паролей.
+
+Пример уведомления:
+
+```
+⚠️ Неудачная попытка входа по SSH
+Сервер: myserver
+Пользователь: admin (такого пользователя нет)
+IP: 198.51.100.8
+Метод: password
+Время: 2026-11-30 12:00:03
+Повторов с этого IP скрыто: 14
+```
+
+## Требования
+
+- Linux с systemd и OpenSSH (Debian, Ubuntu, RHEL/Fedora и т. п.)
+- `bash` 4.2+, `curl`, `tail` (есть почти везде)
+- Telegram-бот: токен от [@BotFather](https://t.me/BotFather) и ID чата.
+  Свой ID можно узнать у [@userinfobot](https://t.me/userinfobot); бот должен быть запущен
+  (отправьте ему `/start`) или добавлен в нужную группу.
+
+## Установка
+
+1. Скопируйте скрипт:
+
+   ```bash
+   sudo install -m 755 ssh-login-notify.sh /usr/local/bin/ssh-login-notify.sh
+   ```
+
+2. Создайте файл настроек (токен хранится только здесь, доступ — только у root):
+
+   ```bash
+   sudo install -m 600 /dev/null /etc/ssh-login-notify.env
+   sudo nano /etc/ssh-login-notify.env
+   ```
+
+   ```bash
+   BOT_TOKEN="123456789:AAExampleTokenFromBotFather"
+   CHAT_ID="123456789"
+   ```
+
+   Формат — простые строки `ИМЯ="значение"`, без `export` и без пробелов вокруг `=`.
+
+3. Проверьте, что сообщения доходят:
+
+   ```bash
+   sudo /usr/local/bin/ssh-login-notify.sh --test
+   ```
+
+4. Создайте systemd-сервис `/etc/systemd/system/ssh-login-notify.service`:
+
+   ```ini
+   [Unit]
+   Description=SSH login notifications to Telegram
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   Type=simple
+   ExecStart=/usr/local/bin/ssh-login-notify.sh
+   EnvironmentFile=/etc/ssh-login-notify.env
+   Restart=always
+   RestartSec=5
+
+   # Права: сервису не нужен root — достаточно читать логи
+   DynamicUser=yes
+   SupplementaryGroups=adm systemd-journal
+   NoNewPrivileges=yes
+   ProtectSystem=strict
+   ProtectHome=yes
+   PrivateTmp=yes
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+5. Запустите:
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now ssh-login-notify.service
+   sudo systemctl status ssh-login-notify.service
+   ```
+
+Логи сервиса: `journalctl -u ssh-login-notify -f`.
+
+> Если на вашем дистрибутиве нет группы `adm` (ошибка `status=216/GROUP`),
+> удалите её из `SupplementaryGroups` или временно уберите `DynamicUser=yes`
+> (тогда сервис будет работать от root).
+
+## Настройки
+
+Все параметры задаются в `/etc/ssh-login-notify.env` (или переменными окружения).
+
+| Переменная         | По умолчанию               | Описание |
+|--------------------|----------------------------|----------|
+| `BOT_TOKEN`        | —                          | Токен бота (**обязательно**) |
+| `CHAT_ID`          | —                          | ID чата, группы или `@channel` (**обязательно**) |
+| `SERVER_NAME`      | вывод `hostname`           | Имя сервера в сообщениях (удобно при нескольких серверах) |
+| `NOTIFY_SUCCESS`   | `1`                        | `0` — не уведомлять об успешных входах |
+| `NOTIFY_FAILED`    | `1`                        | `0` — не уведомлять о неудачных попытках |
+| `FAIL_COOLDOWN`    | `60`                       | Не чаще одного сообщения о неудаче с одного IP за N секунд |
+| `FAIL_MAX_PER_MIN` | `10`                       | Общий лимит сообщений о неудачах в минуту (защита от распределённого перебора) |
+| `LOG_SOURCE`       | `auto`                     | `auto`, `file` (`/var/log/auth.log`) или `journal` (journald) |
+| `LOG_FILE`         | `/var/log/auth.log`        | Путь к логу для режима `file` |
+| `TELEGRAM_API`     | `https://api.telegram.org` | Адрес Bot API (например, свой прокси) |
+
+В режиме `auto` скрипт использует `/var/log/auth.log`, а если его нет (RHEL/Fedora, минимальные
+образы Debian без rsyslog) — journald.
+
+Уведомления об **успешных** входах никогда не ограничиваются по частоте.
+
+## Что исправлено по сравнению с исходными скриптами
+
+- **Неверное имя пользователя при неудачном входе.** Для несуществующих аккаунтов
+  (`Failed password for invalid user admin ...`) старый скрипт показывал пользователя `invalid`.
+- **Инъекция параметров в запрос к Telegram.** Имя пользователя вводит атакующий, а текст
+  отправлялся через `-d text=...` без кодирования: имя вида `x&chat_id=...` ломало запрос
+  и позволяло подмешивать параметры. Теперь используется `--data-urlencode`, спецсимволы
+  (`& + % #`) тоже передаются корректно.
+- **Подделка IP и событий через имя пользователя.** Разбор через `grep -oP '(?<=from )'`
+  и позиции `awk '{print $11}'` можно было обмануть специально сформированным логином.
+  Теперь строка сначала проверяется на принадлежность `sshd`, а IP берётся из реального
+  (последнего) `from ... port ...`.
+- **Разбор по номерам полей `awk`** ломался на современных системах, где rsyslog пишет время в
+  формате ISO 8601 (`2026-11-30T12:00:00+01:00`), а также на `sshd-session` (OpenSSH 9.8+).
+- **Нет `/var/log/auth.log`** (Debian без rsyslog, RHEL/Fedora): `tail -F` молча ждал файл
+  вечно. Теперь автоматический переход на journald или понятная ошибка.
+- **Спам и бан бота Telegram** при переборе паролей: добавлены лимиты на IP и общий.
+- **Зависание при недоступном Telegram:** добавлены таймаут и повторные попытки; ошибки
+  отправки пишутся в журнал, а не теряются из-за `> /dev/null`.
+- **Токен в аргументах `curl`** был виден всем пользователям через `ps`. Теперь передаётся через stdin.
+- `read` без `-r` портил обратные слэши, `echo $line` без кавычек подвергался разбиению слов
+  и раскрытию `*`. Исправлено.
+- `Accepted` искался по всей строке, поэтому его мог вызвать не-sshd процесс; теперь учитываются
+  только сообщения sshd.
+- Проверка настроек при старте: заглушки вроде `XXXXXXXXXXXXX` или `твой_токен_бота` больше
+  не приводят к молчаливой работе вхолостую.
+- Токен вынесен из скрипта в отдельный файл с правами `600`; сервис не запускается от root.
+- Если поток логов обрывается, скрипт завершается с ошибкой, и systemd перезапускает сервис
+  (`RestartSec=5` защищает от цикла перезапусков).
+- Исправлены опечатки в имени сервиса (`monitor-aut`, `auntentifications`).
+
+## Ограничения
+
+- Отслеживаются только входы по **SSH**. Консольные входы, `su` и `sudo` не учитываются.
+- События, произошедшие, пока сервис был остановлен или перезапускался, не отправляются
+  (чтение начинается с конца лога).
+- Время в сообщении — время обработки события скриптом (практически совпадает с моментом входа).
+- Уведомления в Telegram не заменяют `fail2ban`, ключи вместо паролей и отключение
+  `PasswordAuthentication`: скрипт сообщает о проблеме, но не блокирует атакующего.
+
+## Лицензия
+
+На ваше усмотрение: исходные репозитории лицензии не содержат.
